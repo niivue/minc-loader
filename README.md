@@ -4,10 +4,10 @@ The minc-loader is a NiiVue plugin that converts [MINC format](https://en.wikibo
 
 ## Usage
 
-`src/minc2nii.js` is a command-line converter; `bun run test` runs the regression tests, and `bun run dev` serves the [live demo](https://rordenlab.github.io/minc-loader/) (NiiVue 1.0 API) locally with hot reloading.
+`src/minc2nii.js` is a command-line converter; `bun run test` runs the regression tests, and `bun run dev` serves the [live demo](https://niivue.github.io/minc-loader/) (NiiVue 1.0 API) locally with hot reloading.
 
 ```
-git clone https://github.com/rordenlab/minc-loader.git
+git clone https://github.com/niivue/minc-loader.git
 cd minc-loader
 bun install
 bun run test

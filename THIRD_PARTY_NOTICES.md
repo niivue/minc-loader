@@ -1,6 +1,6 @@
 # Third-party notices
 
-The deployed demo bundles the following components. This project as a whole is AGPL-3.0-or-later; see [LICENSE](LICENSE). Source: https://github.com/rordenlab/minc-loader
+The deployed demo bundles the following components. This project as a whole is AGPL-3.0-or-later; see [LICENSE](LICENSE). Source: https://github.com/niivue/minc-loader
 
 ## BrainBrowser (`src/lib/hdf5.js`, `src/lib/cdf.js`)
 
