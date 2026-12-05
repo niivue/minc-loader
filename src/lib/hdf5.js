@@ -33,7 +33,6 @@
  * For details on the HDF5 format, see:
  * https://www.hdfgroup.org/HDF5/doc/H5.format.html
  */
-;('use strict')
 
 async function decompress(data) {
   const format =
@@ -53,6 +52,79 @@ async function decompress(data) {
   return result
 }
 
+// Copy a chunk (always stored at full chunk size, even at dataset edges)
+// to its origin in the row-major dataset, one contiguous row at a time.
+function placeChunk(dst, chunk, dims, chunkDims, origin) {
+  const nd = dims.length
+  const ext = dims.map((d, k) => Math.min(chunkDims[k], d - origin[k]))
+  const dstStride = new Array(nd).fill(1)
+  const chunkStride = new Array(nd).fill(1)
+  for (let k = nd - 2; k >= 0; k--) {
+    dstStride[k] = dstStride[k + 1] * dims[k + 1]
+    chunkStride[k] = chunkStride[k + 1] * chunkDims[k + 1]
+  }
+  // a chunk spanning all but the slowest axis is one contiguous block
+  if (chunkDims.every((c, k) => k === 0 || c === dims[k])) {
+    dst.set(chunk.subarray(0, ext[0] * dstStride[0]), origin[0] * dstStride[0])
+    return
+  }
+  const rowLen = ext[nd - 1]
+  const idx = new Array(nd).fill(0)
+  while (true) {
+    let src = 0
+    let dstOff = 0
+    for (let k = 0; k < nd; k++) {
+      src += idx[k] * chunkStride[k]
+      dstOff += (origin[k] + idx[k]) * dstStride[k]
+    }
+    dst.set(chunk.subarray(src, src + rowLen), dstOff)
+    let k = nd - 2
+    while (k >= 0 && ++idx[k] === ext[k]) idx[k--] = 0
+    if (k < 0) return
+  }
+}
+
+// HDF5 H5_checksum_fletcher32: 16-bit big-endian words, folded every 360 words so sums stay 32-bit
+function fletcher32(bytes) {
+  let sum1 = 0
+  let sum2 = 0
+  let i = 0
+  for (let left = bytes.length >> 1; left > 0;) {
+    const end = i + 2 * Math.min(left, 360)
+    left -= (end - i) >> 1
+    for (; i < end; i += 2) {
+      sum1 += (bytes[i] << 8) | bytes[i + 1]
+      sum2 += sum1
+    }
+    sum1 = (sum1 & 0xffff) + (sum1 >>> 16)
+    sum2 = (sum2 & 0xffff) + (sum2 >>> 16)
+  }
+  if (bytes.length & 1) {
+    sum1 += bytes[i] << 8
+    sum2 += sum1
+    sum1 = (sum1 & 0xffff) + (sum1 >>> 16)
+    sum2 = (sum2 & 0xffff) + (sum2 >>> 16)
+  }
+  sum1 = (sum1 & 0xffff) + (sum1 >>> 16)
+  sum2 = (sum2 & 0xffff) + (sum2 >>> 16)
+  return ((sum2 << 16) | sum1) >>> 0
+}
+
+// Verify and remove the trailing little-endian checksum; HDF5 also accepts the
+// byte-swapped form written by HDF5 1.6.x
+function stripFletcher32(bytes) {
+  const n = bytes.length - 4
+  const data = bytes.subarray(0, n)
+  const sum = fletcher32(data)
+  const c = bytes.subarray(n)
+  const stored = (c[0] | (c[1] << 8) | (c[2] << 16) | (c[3] << 24)) >>> 0
+  const swapped = (c[1] | (c[0] << 8) | (c[3] << 16) | (c[2] << 24)) >>> 0
+  if (stored !== sum && swapped !== sum) {
+    throw new Error('HDF5 Fletcher32 checksum mismatch')
+  }
+  return data
+}
+
 /* Internal type codes. These have nothing to do with HDF5. */
 var type_enum = {
   INT8: 1,
@@ -66,72 +138,15 @@ var type_enum = {
   STR: 9
 }
 
-function join(array, string) {
-  var result = ''
-  if (array && array.length) {
-    var i
-    for (i = 0; i < array.length - 1; i += 1) {
-      result += array[i]
-      result += string
-    }
-    result += array[i]
-  }
-  return result
-}
-
-function typeName(x) {
-  if (!x) {
-    return 'undefined'
-  }
-  return x.constructor.name
-}
-/*
- * Recursively print out the structure and contents of the file.
- * Primarily useful for debugging.
- */
-export function printStructure(link, level) {
-  var i
-  var msg = ''
-  for (i = 0; i < level * 2; i += 1) {
-    msg += ' '
-  }
-  msg += link.name + (link.children.length ? '/' : '')
-  if (link.type > 0) {
-    msg += ' ' + typeName(link.array)
-    if (link.dims.length) {
-      msg += '[' + link.dims.join(', ') + ']'
-    }
-    if (link.array) {
-      msg += ':' + link.array.length
-    } else {
-      msg += ' NULL'
-    }
-  }
-  console.log(msg)
-
-  Object.keys(link.attributes).forEach(function (name) {
-    var value = link.attributes[name]
-
-    msg = ''
-    for (i = 0; i < level * 2 + 1; i += 1) {
-      msg += ' '
-    }
-    msg += link.name + ':' + name + ' ' + typeName(value) + '[' + value.length + '] '
-    if (typeof value === 'string') {
-      msg += JSON.stringify(value)
-    } else {
-      msg += '{' + join(value.slice(0, 16), ', ')
-      if (value.length > 16) {
-        msg += ', ...'
-      }
-      msg += '}'
-    }
-    console.log(msg)
-  })
-
-  link.children.forEach(function (child) {
-    printStructure(child, level + 1)
-  })
+const TYPED_ARRAYS = {
+  [type_enum.INT8]: Int8Array,
+  [type_enum.UINT8]: Uint8Array,
+  [type_enum.INT16]: Int16Array,
+  [type_enum.UINT16]: Uint16Array,
+  [type_enum.INT32]: Int32Array,
+  [type_enum.UINT32]: Uint32Array,
+  [type_enum.FLT]: Float32Array,
+  [type_enum.DBL]: Float64Array
 }
 
 export function findDataset(link, name) {
@@ -166,100 +181,6 @@ export function isRgbVolume(header, image) {
     order[order.length - 1] === 'vector_dimension' &&
     header.vector_dimension.space_length === 3
   )
-}
-
-export function typeIsFloat(typ) {
-  return typ >= type_enum.FLT && typ <= type_enum.DBL
-}
-
-export function scaleVoxels(image, image_min, image_max, valid_range, debug) {
-  var new_abuf = new ArrayBuffer(image.array.length * Float32Array.BYTES_PER_ELEMENT)
-  var new_data = new Float32Array(new_abuf)
-  var n_slice_dims = image.dims.length - image_min.dims.length
-  if (n_slice_dims < 1) {
-    throw new Error('Too few slice dimensions: ' + image.dims.length + ' ' + image_min.dims.length)
-  }
-  var n_slice_elements = 1
-  var i
-  for (i = image_min.dims.length; i < image.dims.length; i += 1) {
-    n_slice_elements *= image.dims[i]
-  }
-  if (debug) {
-    console.log(n_slice_elements + ' voxels in slice.')
-  }
-  var real_sum = 0
-  var n_voxels = 0
-  var real_max = -Number.MAX_VALUE
-  var real_min = Number.MAX_VALUE
-  var im = image.array
-  var im_max = image_max.array
-  var im_min = image_min.array
-  if (debug) {
-    console.log('valid range is ' + valid_range[0] + ' to ' + valid_range[1])
-  }
-  var vrange
-  var rrange
-  var vmin = valid_range[0]
-  var rmin
-  var j
-  var v
-  var is_float = typeIsFloat(image.type)
-  for (i = 0; i < image_min.array.length; i += 1) {
-    if (debug) {
-      console.log(i + ' ' + im_min[i] + ' ' + im_max[i] + ' ' + im[i * n_slice_elements])
-    }
-    if (is_float) {
-      /* For floating-point volumes there is no scaling to be performed.
-       * We do scan the data and make sure voxels are within the valid
-       * range, and collect our statistics.
-       */
-      for (j = 0; j < n_slice_elements; j += 1) {
-        v = im[n_voxels]
-        if (v < valid_range[0] || v > valid_range[1]) {
-          new_data[n_voxels] = 0.0
-        } else {
-          new_data[n_voxels] = v
-          real_sum += v
-          if (v > real_max) {
-            real_max = v
-          }
-          if (v < real_min) {
-            real_min = v
-          }
-        }
-        n_voxels += 1
-      }
-    } else {
-      /* For integer volumes we have to scale each slice according to image-min,
-       * image-max, and valid_range.
-       */
-      vrange = valid_range[1] - valid_range[0]
-      rrange = im_max[i] - im_min[i]
-      rmin = im_min[i]
-      for (j = 0; j < n_slice_elements; j += 1) {
-        v = ((im[n_voxels] - vmin) / vrange) * rrange + rmin
-        new_data[n_voxels] = v
-        real_sum += v
-        n_voxels += 1
-        if (v > real_max) {
-          real_max = v
-        }
-        if (v < real_min) {
-          real_min = v
-        }
-      }
-    }
-  }
-
-  if (debug) {
-    console.log('Min: ' + real_min)
-    console.log('Max: ' + real_max)
-    console.log('Sum: ' + real_sum)
-    console.log('Mean: ' + real_sum / n_voxels)
-    console.log('Count: ' + n_voxels)
-  }
-
-  return new_abuf
 }
 
 /* The following polyfill copied verbatim from MDN 2016-06-16 */
@@ -309,7 +230,6 @@ function createLink() {
   r.hdr_offset = 0 // offset to object header.
   r.data_offset = 0 // offset to actual data.
   r.data_length = 0 // length of data.
-  r.n_filled = 0 // counts elements written to array
   r.chunk_size = 0 // number of bytes per chunk.
   r.chunk_dims = [] // dimensions of chunks.
   r.sym_btree = 0 // offset of symbol table btree
@@ -320,7 +240,7 @@ function createLink() {
   r.children = [] // not associative for now.
   r.array = undefined // actual data, if dataset.
   r.type = -1 // type of data.
-  r.inflate = false // true if need to inflate (gzip).
+  r.filters = [] // HDF5 filter ids in pipeline (write) order.
   r.dims = [] // dimension sizes.
   return r
 }
@@ -357,8 +277,6 @@ export async function hdf5Reader(abuf, debug) {
    * data associated with the link.
    * @property {number} type The type of the data associated with this
    * node, one of the type_enum values.
-   * @property {boolean} inflate True if the data needs to be decompressed
-   * during loading.
    * @property {array} dims The lengths of each dimension in the image.
    * @description This object is used to represent HDF5 objects such as
    * groups and datasets, or NetCDF variables.
@@ -444,7 +362,7 @@ export async function hdf5Reader(abuf, debug) {
     return v
   }
   function getLength() {
-    var v = dv.getUint64(dv_offset, little_endian)
+    var v = superblk.lensz === 4 ? dv.getUint32(dv_offset, little_endian) : dv.getUint64(dv_offset, little_endian)
     dv_offset += superblk.lensz
     return v
   }
@@ -609,11 +527,8 @@ export async function hdf5Reader(abuf, debug) {
   dv.getUint64 = function (off, little_endian) {
     var l4 = dv.getUint32(off + 0, little_endian)
     var u4 = dv.getUint32(off + 4, little_endian)
-    if (little_endian) {
-      return (u4 << 32) + l4
-    } else {
-      return (l4 << 32) + u4
-    }
+    // << 32 is << 0 in JS; multiply to keep offsets past 4 GiB
+    return little_endian ? u4 * 2 ** 32 + l4 : l4 * 2 ** 32 + u4
   }
 
   /* Verify that the expected signature is found at this offset.
@@ -635,7 +550,7 @@ export async function hdf5Reader(abuf, debug) {
       throw new Error('Bad magic string in HDF5')
     }
     sb.sbver = getU8()
-    if (sb.sbver > 2) {
+    if (sb.sbver > 3) {
       throw new Error('Unsupported HDF5 superblock version ' + sb.sbver)
     }
     if (sb.sbver <= 1) {
@@ -657,7 +572,7 @@ export async function hdf5Reader(abuf, debug) {
       sb.gfsi_addr = getOffset(sb.offsz)
       sb.eof_addr = getOffset(sb.offsz)
       sb.dib_addr = getOffset(sb.offsz)
-      sb.root_ln_offs = getOffset(sb.offsz)
+      skip(sb.lensz) // root link-name offset (unused)
       sb.root_addr = getOffset(sb.offsz)
       sb.root_cache_type = getU32()
       skip(4)
@@ -671,6 +586,9 @@ export async function hdf5Reader(abuf, debug) {
       sb.eof_addr = getOffset(sb.offsz)
       sb.root_addr = getOffset(sb.offsz)
       sb.checksum = getU32()
+    }
+    if (![4, 8].includes(sb.offsz) || ![4, 8].includes(sb.lensz)) {
+      throw new Error('Unsupported HDF5 offset/length size ' + sb.offsz + '/' + sb.lensz)
     }
     if (debug) {
       console.log('HDF5 SB ' + sb.sbver + ' ' + sb.offsz + ' ' + sb.lensz + ' ' + sb.cflags)
@@ -907,34 +825,35 @@ export async function hdf5Reader(abuf, debug) {
     hdf5V2BtreeRecords(fh, typ, nrec, link)
   }
 
-  /* read the hdf5 v2 btree internal node */
-  function hdf5V2BtreeInternalNode(fh, nrec, depth, link) {
+  /* read the hdf5 v2 btree internal node and descend into its children */
+  function hdf5V2BtreeInternalNode(fh, bh, nrec, depth, link) {
     if (!checkSignature('BTIN')) {
       throw new Error('Bad or missing BTIN signature')
     }
-    var ver = getU8()
-    var type = getU8()
-    var i
-
-    if (debug) {
-      console.log('BTIN V' + ver + ' T' + type)
+    skip(2) // version, type
+    hdf5V2BtreeRecords(fh, bh.type, nrec, link)
+    // child record counts are sized to fit their maxima (HDF5 H5B2__hdr_init)
+    const enc = (n) => Math.floor(Math.log2(n) / 8) + 1
+    const leafMax = Math.floor((bh.nodesz - 10) / bh.recsz)
+    let cum = leafMax // after the loop: max records below a child
+    for (let d = 1; d < depth; d++) {
+      const ptr = superblk.offsz + enc(leafMax) + (d > 1 ? enc(cum) : 0)
+      const max = Math.floor((bh.nodesz - 10 - ptr) / (bh.recsz + ptr))
+      cum = (max + 1) * cum + max
     }
-    hdf5V2BtreeRecords(fh, type, nrec, link)
-    for (i = 0; i <= nrec; i++) {
-      var child_offset = getOffset()
-      var child_nrec = getUXX(1) // TODO: calculate real size!!
-      var child_total
-      /* TODO: unfortunately, this field is optional and
-       * variably-sized. Calculating the size is non-trivial, as it
-       * depends on the total depth and size of the tree. For now
-       * we will just assume it is its minimum size, as I've never
-       * encountered a file with depth > 1 anyway.
-       */
+    const children = []
+    for (let i = 0; i <= nrec; i++) {
+      const address = getOffset()
+      const n = getUXX(enc(leafMax))
+      if (depth > 1) skip(enc(cum)) // total records below the child
+      children.push([address, n])
+    }
+    for (const [address, n] of children) {
+      seek(address)
       if (depth > 1) {
-        child_total = getUXX(1)
-      }
-      if (debug) {
-        console.log(' child->' + child_offset + ' ' + child_nrec + ' ' + child_total)
+        hdf5V2BtreeInternalNode(fh, bh, n, depth - 1, link)
+      } else {
+        hdf5V2BtreeLeafNode(fh, n, link)
       }
     }
   }
@@ -976,26 +895,6 @@ export async function hdf5Reader(abuf, debug) {
       return msg_names[n]
     }
     throw new Error('Unknown message type ' + n + ' ' + tell())
-  }
-
-  // Compute the expected uncompressed size of a chunk.  We have to
-  // do some additional calculation because it is possible to have a
-  // "padded" chunk when the chunk dimension is not an even multiple
-  // of the total dataset dimension.
-  //
-  function calcChunkSize(dims, chunk_dims, chunk_offsets) {
-    var j
-    var result = 1
-    for (j = 0; j < dims.length; j++) {
-      // compute the number of remaining points in this chunk.
-      var diff = dims[j] - chunk_offsets[j]
-      if (chunk_dims[j] > diff) {
-        result *= diff
-      } else {
-        result *= chunk_dims[j]
-      }
-    }
-    return result
   }
 
   function hdf5V1BtreeNode(link) {
@@ -1062,27 +961,18 @@ export async function hdf5Reader(abuf, debug) {
           chunks[i].chunk_offsets.push(getU64())
         }
         bt.keys[i].child_address = getOffset()
-        if (i < bt.entries_used) {
-          if (debug) {
-            console.log(
-              '  BTREE ' +
-                i +
-                ' chunk_size ' +
-                chunks[i].chunk_size +
-                ' filter_mask ' +
-                chunks[i].filter_mask +
-                ' addr ' +
-                bt.keys[i].child_address
-            )
-          }
+        if (debug) {
+          console.log(
+            '  BTREE ' +
+              i +
+              ' chunk_size ' +
+              chunks[i].chunk_size +
+              ' filter_mask ' +
+              chunks[i].filter_mask +
+              ' addr ' +
+              bt.keys[i].child_address
+          )
         }
-      }
-      chunks[i] = {}
-      chunks[i].chunk_size = getU32()
-      chunks[i].filter_mask = getU32()
-      chunks[i].chunk_offsets = []
-      for (j = 0; j < link.dims.length + 1; j += 1) {
-        chunks[i].chunk_offsets.push(getU64())
       }
 
       /* If we're at a leaf node, we have data to deal with.
@@ -1091,21 +981,24 @@ export async function hdf5Reader(abuf, debug) {
       if (bt.node_level === 0) {
         var length
         var offset
-        var sp
-        var dp
 
         for (i = 0; i < bt.entries_used; i += 1) {
           length = chunks[i].chunk_size
           offset = bt.keys[i].child_address
-          var dst_length = calcChunkSize(link.dims, link.chunk_dims, chunks[i].chunk_offsets)
           if (!Array.isArray(link.arrayOffset)) {
             link.arrayOffset = []
             link.arrayLength = []
-            link.arrayDstLength = []
+            link.arrayChunkOrigin = []
+            link.arrayFilterMask = []
           }
           link.arrayOffset.push(offset)
           link.arrayLength.push(length)
-          link.arrayDstLength.push(dst_length)
+          // a corrupt origin would give negative extents and loop forever in placeChunk
+          if (link.dims.some((d, k) => !(chunks[i].chunk_offsets[k] < d))) {
+            throw new Error('Chunk outside dataset')
+          }
+          link.arrayChunkOrigin.push(chunks[i].chunk_offsets)
+          link.arrayFilterMask.push(chunks[i].filter_mask)
         }
       } else {
         for (i = 0; i < bt.entries_used; i += 1) {
@@ -1134,7 +1027,7 @@ export async function hdf5Reader(abuf, debug) {
     var child
     var spp
     for (i = 0; i < 2 * superblk.gln_k; i += 1) {
-      link_name_offset = getOffset()
+      link_name_offset = getLength()
       ohdr_address = getOffset()
       cache_type = getU32()
       skip(20)
@@ -1531,9 +1424,13 @@ export async function hdf5Reader(abuf, debug) {
       } else if (cls === 1) {
         link.data_length = n_items
       }
-    } else if (ver === 3) {
+    } else if (ver === 3 || ver === 4) {
       cls = getU8()
       msg = 'hdf5MsgLayout V' + ver + ' C' + cls
+      // v4 changes only the chunked encoding (new chunk indexes)
+      if (ver === 4 && cls > 1) {
+        throw new Error('Unsupported HDF5 v4 layout class ' + cls)
+      }
 
       if (cls === 0) {
         cdsz = getU16()
@@ -1554,7 +1451,6 @@ export async function hdf5Reader(abuf, debug) {
         n_dim = getU8()
         dtadr = getOffset()
         link.data_offset = dtadr
-        link.chunk_size = 1
         for (i = 0; i < n_dim - 1; i += 1) {
           dim[i] = getU32()
           n_items *= dim[i]
@@ -1601,13 +1497,12 @@ export async function hdf5Reader(abuf, debug) {
     var ncdv
     for (i = 0; i < nflt; i += 1) {
       fiv = getU16()
-      if (fiv !== 1) {
-        /* deflate */
+      // 1 = deflate, 3 = fletcher32 (libminc writes deflate then fletcher32); undone in reverse order
+      if (fiv !== 1 && fiv !== 3) {
         throw new Error('Unimplemented HDF5 filter ' + fiv)
-      } else {
-        link.inflate = true
       }
-      if (ver === 1 || fiv > 256) {
+      link.filters.push(fiv)
+      if (ver === 1 || fiv >= 256) {
         nlen = getU16()
       } else {
         nlen = 0
@@ -1615,7 +1510,8 @@ export async function hdf5Reader(abuf, debug) {
 
       flags = getU16()
       ncdv = getU16()
-      if ((ncdv & 1) !== 0) {
+      // only version 1 pads client data to an even count
+      if (ver === 1 && (ncdv & 1) !== 0) {
         ncdv += 1
       }
       if (nlen !== 0) {
@@ -1673,16 +1569,8 @@ export async function hdf5Reader(abuf, debug) {
     }
     var val_type = hdf5MsgDatatype(dt_len)
     var n_items = hdf5MsgDataspace(ds_len)
-    var val_len = 0
-    if (sz > 0) {
-      if (ver < 3) {
-        val_len = sz - (8 + nm_len + dt_len + ds_len)
-      } else {
-        val_len = sz - (9 + nm_len + dt_len + ds_len)
-      }
-    } else {
-      val_len = val_type.typ_length * n_items
-    }
+    // the message size includes padding to 8 bytes in v1 object headers
+    var val_len = val_type.typ_length * n_items
     if (debug) {
       console.log('  attribute data size ' + val_len + ' ' + tell())
     }
@@ -1782,21 +1670,13 @@ export async function hdf5Reader(abuf, debug) {
     if (debug) {
       console.log('FHDB V:' + ver + ' R:' + row + ' O:' + block_offset + ' A:' + address)
     }
-    var header_length = 5 + superblk.offsz + cb
-    if ((fh.flags & 2) !== 0) {
-      header_length += 4
-    }
     var block_length
     if (row <= 1) {
       block_length = fh.start_blksz
     } else {
       block_length = Math.pow(2, row - 1) * fh.start_blksz
     }
-    if (callback) {
-      return callback(row, address, block_offset, block_length)
-    } else {
-      return true // continue enumeration.
-    }
+    return callback(row, address, block_offset, block_length)
   }
 
   /*
@@ -1936,7 +1816,7 @@ export async function hdf5Reader(abuf, debug) {
       }
       seek(bh.root_addr)
       if (bh.depth > 0) {
-        hdf5V2BtreeInternalNode(fh, bh.root_nrec, bh.depth, link)
+        hdf5V2BtreeInternalNode(fh, bh, bh.root_nrec, bh.depth, link)
       } else {
         hdf5V2BtreeLeafNode(fh, bh.root_nrec, link)
       }
@@ -2065,6 +1945,7 @@ export async function hdf5Reader(abuf, debug) {
     var hmsg
     var cq_head
     var spp
+    const visited = new Set() // a self-referencing continuation would loop forever
 
     while (true) {
       while (msg_bytes - msg_offs >= 8) {
@@ -2110,6 +1991,10 @@ export async function hdf5Reader(abuf, debug) {
 
       if (continuation_queue.length !== 0) {
         cq_head = continuation_queue.shift()
+        if (visited.has(cq_head.cq_off)) {
+          throw new Error('Cyclic v2 object header continuation')
+        }
+        visited.add(cq_head.cq_off)
         seek(cq_head.cq_off)
         msg_bytes = cq_head.cq_len - 4
         msg_offs = 0
@@ -2125,17 +2010,10 @@ export async function hdf5Reader(abuf, debug) {
     }
 
     link.children.forEach(function (child, link_num) {
-      seek(child.hdr_offset)
       if (debug) {
         console.log(link_num + ' ' + child.hdr_offset + ' ' + child.name)
       }
-      if (checkSignature('OHDR')) {
-        seek(child.hdr_offset)
-        hdf5V2ObjectHeader(child)
-      } else {
-        seek(child.hdr_offset)
-        hdf5V1ObjectHeader(child)
-      }
+      objectHeader(child, child.hdr_offset)
     })
   }
 
@@ -2153,7 +2031,6 @@ export async function hdf5Reader(abuf, debug) {
         console.log('allocating ' + n_bytes + ' bytes')
       }
       var ab = new ArrayBuffer(n_bytes)
-      link.n_filled = 0
       switch (link.type) {
         case type_enum.INT8:
           link.array = new Int8Array(ab)
@@ -2282,26 +2159,36 @@ export async function hdf5Reader(abuf, debug) {
     }
 
     if (link.sym_btree !== 0 && link.sym_lheap !== 0) {
-      seek(link.sym_btree)
-      var bt = hdf5V1BtreeNode()
       seek(link.sym_lheap)
-      var lh = hdf5LocalHeap()
-      var i
-      for (i = 0; i < bt.entries_used; i += 1) {
-        seek(bt.keys[i].child_address)
-        if (checkSignature('SNOD')) {
-          seek(bt.keys[i].child_address)
-          hdf5GroupSymbolTable(lh, link)
-        } else {
-          seek(bt.keys[i].child_address)
-          hdf5V1ObjectHeader(link)
+      const lh = hdf5LocalHeap()
+      // group B-tree: internal nodes point to TREE nodes, leaves to SNODs
+      const walk = (address) => {
+        seek(address)
+        const bt = hdf5V1BtreeNode()
+        for (const key of bt.keys) {
+          if (bt.node_level > 0) {
+            walk(key.child_address)
+          } else {
+            seek(key.child_address)
+            hdf5GroupSymbolTable(lh, link)
+          }
         }
       }
+      walk(link.sym_btree)
 
-      link.children.forEach(function (child) {
-        seek(child.hdr_offset)
-        hdf5V1ObjectHeader(child)
-      })
+      link.children.forEach((child) => objectHeader(child, child.hdr_offset))
+    }
+  }
+
+  // the header version is set by its signature, not the superblock (h5py mixes v0 superblocks and v2 headers)
+  function objectHeader(link, address) {
+    seek(address)
+    const isV2 = checkSignature('OHDR')
+    seek(address)
+    if (isV2) {
+      hdf5V2ObjectHeader(link)
+    } else {
+      hdf5V1ObjectHeader(link)
     }
   }
 
@@ -2310,119 +2197,34 @@ export async function hdf5Reader(abuf, debug) {
   var root = createLink()
 
   superblk = hdf5Superblock()
-  seek(superblk.root_addr)
-  if (superblk.sbver <= 1) {
-    hdf5V1ObjectHeader(root)
-  } else {
-    hdf5V2ObjectHeader(root)
-  }
+  objectHeader(root, superblk.root_addr)
   loadData(root)
   async function checkNode(link) {
     // we use the async DecompressionStream API. TODO: defer and segment each volume as required
-    if (link.arrayOffset !== undefined && link.arrayLength !== undefined && link.arrayDstLength !== undefined) {
+    if (link.arrayOffset !== undefined) {
       for (let i = 0; i < link.arrayOffset.length; i += 1) {
-        const offset = link.arrayOffset[i]
-        const length = link.arrayLength[i]
-        const dst_length = link.arrayDstLength[i]
-        if (link.inflate) {
-          const sp = new Uint8Array(abuf, offset, length)
-          //let dp = pako.inflate(sp)
-          let dp = await decompress(sp)
-          switch (link.type) {
-            case type_enum.INT8:
-              dp = new Int8Array(dp.buffer)
-              break
-            case type_enum.UINT8:
-              dp = new Uint8Array(dp.buffer)
-              break
-            case type_enum.INT16:
-              dp = new Int16Array(dp.buffer)
-              break
-            case type_enum.UINT16:
-              dp = new Uint16Array(dp.buffer)
-              break
-            case type_enum.INT32:
-              dp = new Int32Array(dp.buffer)
-              break
-            case type_enum.UINT32:
-              dp = new Uint32Array(dp.buffer)
-              break
-            case type_enum.FLT:
-              dp = new Float32Array(dp.buffer)
-              break
-            case type_enum.DBL:
-              dp = new Float64Array(dp.buffer)
-              break
-            default:
-              throw new Error('Unknown type code ' + link.type)
-          }
-          if (dst_length < dp.length) {
-            dp = dp.subarray(0, dst_length)
-          }
-          if (link.array.length - link.n_filled < dp.length) {
-            dp = dp.subarray(0, link.array.length - link.n_filled)
-            console.log('WARNING: Discarding excess data.')
-          }
-          link.array.set(dp, link.n_filled)
-          link.n_filled += dp.length
-          if (debug) {
-            console.log(link.name + ' ' + sp.length + ' ' + dp.length + ' ' + link.n_filled + '/' + link.array.length)
-          }
-        } else {
-          dp = getArray(link.type, length, offset)
-          link.array.set(dp, link.n_filled)
-          link.n_filled += dp.length
+        let bytes = new Uint8Array(abuf, link.arrayOffset[i], link.arrayLength[i])
+        for (let f = link.filters.length - 1; f >= 0; f--) {
+          // HDF5 sets mask bit f when filter f was skipped for this chunk (e.g. it did not compress)
+          if (link.arrayFilterMask[i] & (1 << f)) continue
+          bytes = link.filters[f] === 1 ? await decompress(bytes) : stripFletcher32(bytes)
         }
+        const dp =
+          bytes.buffer === abuf
+            ? getArray(link.type, bytes.byteLength, bytes.byteOffset)
+            : new TYPED_ARRAYS[link.type](
+                bytes.buffer,
+                bytes.byteOffset,
+                bytes.byteLength / TYPED_ARRAYS[link.type].BYTES_PER_ELEMENT
+              )
+        placeChunk(link.array, dp, link.dims, link.chunk_dims, link.arrayChunkOrigin[i])
       } //for each item in array
     }
     // Recursively check any children using a for...of loop to allow awaiting
-    if (link.children && Array.isArray(link.children)) {
-      for (const child of link.children) {
-        await checkNode(child)
-      }
+    for (const child of link.children) {
+      await checkNode(child)
     }
   }
   await checkNode(root)
   return root
 } /* end of hdf5Reader() */
-
-/*
- * The remaining code after this point is not truly HDF5 specific -
- * it's mostly about converting the MINC file into the form
- * BrainBrowser is able to use. Therefore it is used for both HDF5
- * and NetCDF files.
- */
-
-/*
- * Join does not seem to be defined on the typed arrays in
- * javascript, so I've re-implemented it here, sadly.
- */
-
-/**
- * @doc function
- * @name hdf5.rgbVoxels
- * @param {object} image The 'link' object created using createLink(),
- * that corresponds to the image within the HDF5 or NetCDF file.
- * @returns {object} A new ArrayBuffer that contains the original RGB
- * data augmented with alpha values.
- * @description
- * This function copies the RGB voxels to the destination buffer.
- * Essentially we just convert from 24 to 32 bits per voxel. This
- * is another MINC-specific function.
- */
-function rgbVoxels(image) {
-  var im = image.array
-  var n = im.length
-  var new_abuf = new ArrayBuffer((n / 3) * 4)
-  var new_byte = new Uint8Array(new_abuf)
-  var i,
-    j = 0
-  for (i = 0; i < n; i += 3) {
-    new_byte[j + 0] = im[i + 0]
-    new_byte[j + 1] = im[i + 1]
-    new_byte[j + 2] = im[i + 2]
-    new_byte[j + 3] = 255
-    j += 4
-  }
-  return new_abuf
-}

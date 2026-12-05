@@ -31,8 +31,6 @@
  * https://earthdata.nasa.gov/files/ESDS-RFC-011v2.00.pdf
  */
 
-'use strict'
-
 /* netcdf type codes. */
 var type_enum = {
   BYTE: 1,
@@ -59,15 +57,6 @@ function typeSize(typ) {
  * it out completely.
  */
 function mincify(link, dimids, file_dimensions) {
-  var my_dim = file_dimensions.find(function (dim) {
-    return link.name === dim.name
-  })
-  if (my_dim) {
-    var tmp = new Int32Array(new ArrayBuffer(4))
-    tmp[0] = my_dim.length
-    link.attributes.length = tmp
-  }
-
   var dimorder = ''
   var i
   var dimid
@@ -299,11 +288,9 @@ export function netcdfReader(abuf, debug) {
    * A new "link" object will be created and added to the children
    * of the parent.
    *
-   * Two non-obvious extensions: 1. The automatic creation
+   * Non-obvious extension: the automatic creation
    * of a "dimorder" attribute that indicates the dimension names
-   * associated with this variable. 2. The similar creation
-   * of a "length" attribute reflecting the dimension length for
-   * dimension variables.
+   * associated with this variable.
    */
   function variable(parent) {
     var i
@@ -337,7 +324,6 @@ export function netcdfReader(abuf, debug) {
     child.name = name
     child.type = nc_type
     child.dims = dims
-    child.dimids = dimids
     child.vsize = vsize
     child.begin = begin
     child.nelem = 1
@@ -403,6 +389,10 @@ export function netcdfReader(abuf, debug) {
       link = recvar[i]
       recsz += link.vsize
     }
+    // NetCDF classic does not pad the record of a sole record variable
+    if (recvar.length === 1) {
+      recsz = recvar[0].nelem
+    }
 
     for (i = 0; i < recvar.length; i++) {
       link = recvar[i]
@@ -438,7 +428,9 @@ export function netcdfReader(abuf, debug) {
   attributes(root)
   variables(root)
   records()
-  root.dimensions = file_dimensions
-  root.numrec = numrec
+  // the record (unlimited) dimension is stored with length 0; its real length is numrec
+  root.children.forEach((child) => {
+    child.dims = child.dims.map((d) => (d === 0 ? numrec : d))
+  })
   return root
 }

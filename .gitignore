@@ -1,4 +1,8 @@
 .DS_Store
 package-lock.json
 node_modules/
-/tests/testData/ax.nii
+/tests/testData/ax2.nii
+dist/
+audit*.md
+CLAUDE.local.md
+CLAUDE.md

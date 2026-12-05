@@ -1,8 +1,8 @@
 import './style.css'
-import { setupNiivue } from './setupNiivue'
-document.querySelector('#app').innerHTML = `
-  <div style="width: 100vw; height: 100vh">
-   <canvas id="nvCanvas" ></canvas> 
-  </div>
-`
-setupNiivue(document.querySelector('#nvCanvas'))
+import NiiVue from '@niivue/niivue'
+import { mnc2nii } from './lib/loader.js'
+
+const nv = new NiiVue()
+await nv.attachToCanvas(document.getElementById('nvCanvas'))
+nv.useLoader(mnc2nii, 'mnc', 'nii')
+await nv.loadVolumes([{ url: './ax.mnc' }])

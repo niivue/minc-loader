@@ -2,127 +2,185 @@ import * as nifti from 'nifti-reader-js'
 import * as hdf5 from './hdf5.js'
 import * as cdf from './cdf.js'
 
-function img2nii(root, image, isVerbose = false) {
-  /* The rest of this code is MINC-specific, so like some of the
-   * functions above, it can migrate into minc.js once things have
-   * stabilized.
-   *
-   * This code is responsible for collecting up the various pieces
-   * of important data and metadata, and reorganizing them into the
-   * form the volume viewer can handle.
-   */
-  var image = hdf5.findDataset(root, 'image')
-  if (!image) {
-    throw new Error("Can't find image dataset.")
+const UNSIGNED = new Map([
+  [Int8Array, Uint8Array],
+  [Int16Array, Uint16Array],
+  [Int32Array, Uint32Array]
+])
+const SIGNED = new Map([...UNSIGNED].map(([s, u]) => [u, s]))
+
+function typeRange(array) {
+  const bits = 8 * array.BYTES_PER_ELEMENT
+  const isSigned = UNSIGNED.has(array.constructor)
+  return isSigned ? [-(2 ** (bits - 1)), 2 ** (bits - 1) - 1] : [0, 2 ** bits - 1]
+}
+
+const DEFAULT_COSINES = { xspace: [1, 0, 0], yspace: [0, 1, 0], zspace: [0, 0, 1] }
+
+const NIFTI_TYPES = new Map([
+  [Int8Array, 256],
+  [Uint8Array, 2],
+  [Int16Array, 4],
+  [Uint16Array, 512],
+  [Int32Array, 8],
+  [Uint32Array, 768],
+  [Float32Array, 16],
+  [Float64Array, 64]
+])
+
+// Reinterpret integer data with the given signedness (MINC1 stores sign in an attribute)
+function withSign(array, isUnsigned) {
+  const ctor = (isUnsigned ? UNSIGNED : SIGNED).get(array.constructor)
+  return ctor ? new ctor(array.buffer, array.byteOffset, array.length) : array
+}
+
+// libminc miget_valid_range: range attributes take the image's signedness,
+// each missing bound defaults to the type limit, and the pair is ordered
+function validRange(image) {
+  const isUnsigned = SIGNED.has(image.array.constructor)
+  const attr = (name) => {
+    const a = hdf5.findAttribute(image, name)
+    return typeof a === 'object' ? withSign(a, isUnsigned) : undefined
   }
-  var valid_range = hdf5.findAttribute(image, 'valid_range', 0)
-  /* If no valid_range is found, we substitute our own. */
-  if (!valid_range) {
-    var min_val
-    var max_val
-    switch (image.type) {
-      case type_enum.INT8:
-        min_val = -(1 << 7)
-        max_val = (1 << 7) - 1
-        break
-      case type_enum.UINT8:
-        min_val = 0
-        max_val = (1 << 8) - 1
-        break
-      case type_enum.INT16:
-        min_val = -(1 << 15)
-        max_val = (1 << 15) - 1
-        break
-      case type_enum.UINT16:
-        min_val = 0
-        max_val = (1 << 16) - 1
-        break
-      case type_enum.INT32:
-        min_val = -(1 << 31)
-        max_val = (1 << 31) - 1
-        break
-      case type_enum.UINT32:
-        min_val = 0
-        max_val = (1 << 32) - 1
-        break
+  const [typeLo, typeHi] = typeRange(image.array)
+  const range = attr('valid_range')
+  const [a, b] = range?.length === 2 ? range : [attr('valid_min')?.[0] ?? typeLo, attr('valid_max')?.[0] ?? typeHi]
+  return a <= b ? [a, b] : [b, a]
+}
+
+// Stride of a scaling variable (image-min/max) along each image dimension; 0 where it does not vary
+function scaleStrides(scale, order) {
+  const names = scale.dims.length ? hdf5.findAttribute(scale, 'dimorder').split(',') : []
+  if (names.some((n) => !order.includes(n))) {
+    throw new Error('image-min/max vary over a dimension the image lacks.')
+  }
+  return order.map((n) => {
+    const k = names.indexOf(n)
+    return k < 0 ? 0 : scale.dims.slice(k + 1).reduce((a, b) => a * b, 1)
+  })
+}
+
+// Map stored values from [lo, hi] to [image-min, image-max] where those vary per slice or volume
+function scaleToFloat(array, dims, order, image_min, image_max, lo, hi) {
+  const minStride = scaleStrides(image_min, order)
+  const maxStride = scaleStrides(image_max, order)
+  // trailing dimensions over which neither bound varies share one slope and intercept
+  let nOuter = dims.length
+  while (nOuter > 0 && minStride[nOuter - 1] === 0 && maxStride[nOuter - 1] === 0) nOuter--
+  const inner = dims.slice(nOuter).reduce((a, b) => a * b, 1)
+  const out = new Float32Array(array.length)
+  const idx = new Array(nOuter).fill(0)
+  for (let base = 0; base < array.length; base += inner) {
+    let iMin = 0
+    let iMax = 0
+    for (let k = 0; k < nOuter; k++) {
+      iMin += idx[k] * minStride[k]
+      iMax += idx[k] * maxStride[k]
     }
-    valid_range = Float32Array.of(min_val, max_val)
+    const rmin = image_min.array[iMin]
+    const slope = (image_max.array[iMax] - rmin) / (hi - lo)
+    const inter = rmin - lo * slope
+    for (let j = base; j < base + inner; j++) out[j] = array[j] * slope + inter
+    for (let k = nOuter - 1; k >= 0 && ++idx[k] === dims[k]; k--) idx[k] = 0
   }
-  var image_min = hdf5.findDataset(root, 'image-min')
-  if (!image_min || !image_min.array) {
-    image_min = {
-      array: Float32Array.of(0),
-      dims: []
-    }
+  return out
+}
+
+function img2nii(root, scope, image) {
+  // the NetCDF reader assumes unsigned byte and signed short/int
+  const signtype = hdf5.findAttribute(image, 'signtype')
+  if (typeof signtype === 'string') {
+    image.array = withSign(image.array, signtype.startsWith('unsigned'))
   }
-  var image_max = hdf5.findDataset(root, 'image-max')
-  if (!image_max || !image_max.array) {
-    image_max = {
-      array: Float32Array.of(1),
-      dims: []
-    }
+  // libminc defaults a missing image-min/image-max to 0/1
+  // libminc uses image-min/max only when both exist; otherwise the real range is 0..1
+  let image_min = hdf5.findDataset(scope, 'image-min')
+  let image_max = hdf5.findDataset(scope, 'image-max')
+  if ((image_min && !image_min.array) || (image_max && !image_max.array)) {
+    throw new Error('image-min/max data missing (truncated file?)')
   }
-  /* Create the header expected by the existing brainbrowser code.
-   */
+  if (!image_min?.array || !image_max?.array) {
+    image_min = { array: [0], dims: [] }
+    image_max = { array: [1], dims: [] }
+  }
   var header = {}
-  var tmp = hdf5.findAttribute(image, 'dimorder', 0)
+  var tmp = hdf5.findAttribute(image, 'dimorder')
   if (typeof tmp !== 'string') {
     throw new Error("Can't find dimension order.")
   }
   header.order = tmp.split(',')
-  header.order.forEach(function (dimname) {
+  header.order.forEach(function (dimname, i) {
     var dim = hdf5.findDataset(root, dimname)
     if (!dim) {
-      throw new Error("Can't find dimension variable " + dimname)
+      // a dimension variable is optional (e.g. MINC1 vector_dimension, rawtominc time): use libminc defaults
+      header[dimname] = { space_length: image.dims[i], step: 1, start: 0, direction_cosines: DEFAULT_COSINES[dimname] }
+      return
     }
     header[dimname] = {}
-    const spacing = hdf5.findAttribute(dim, 'spacing', 'regular__')
+    const spacing = hdf5.findAttribute(dim, 'spacing') ?? 'regular__'
     if (spacing === 'irregular') {
-      throw new Error('Irregular spacing not supported.')
+      // irregular time (dynamic PET frames) is fine; only spatial axes need a fixed step
+      if (dimname.endsWith('space')) {
+        throw new Error('Irregular spacing not supported.')
+      }
+      console.warn(`${dimname} is irregularly spaced; NIfTI cannot store its coordinates, so they are dropped`)
     } else if (spacing !== 'regular__') {
       console.warn(`Invalid spacing declaration: ${spacing}; assuming regular`)
     }
-    tmp = hdf5.findAttribute(dim, 'step', 0)
+    tmp = hdf5.findAttribute(dim, 'step')
     if (!tmp) {
       tmp = Float32Array.of(1)
     }
     header[dimname].step = tmp[0]
 
-    tmp = hdf5.findAttribute(dim, 'start', 0)
+    tmp = hdf5.findAttribute(dim, 'start')
     if (!tmp) {
       tmp = Float32Array.of(0)
     }
     header[dimname].start = tmp[0]
 
-    tmp = hdf5.findAttribute(dim, 'length', 0)
-    if (!tmp) {
-      throw new Error("Can't find length for " + dimname)
-    }
-    header[dimname].space_length = tmp[0]
-    tmp = hdf5.findAttribute(dim, 'direction_cosines', 0)
+    header[dimname].space_length = image.dims[i]
+    tmp = hdf5.findAttribute(dim, 'direction_cosines')
     if (tmp) {
-      // why is the bizarre call to slice needed?? it seems to work, though!
-      header[dimname].direction_cosines = Array.prototype.slice.call(tmp)
+      header[dimname].direction_cosines = tmp
     } else {
-      if (dimname === 'xspace') {
-        header[dimname].direction_cosines = [1, 0, 0]
-      } else if (dimname === 'yspace') {
-        header[dimname].direction_cosines = [0, 1, 0]
-      } else if (dimname === 'zspace') {
-        header[dimname].direction_cosines = [0, 0, 1]
-      }
+      header[dimname].direction_cosines = DEFAULT_COSINES[dimname]
     }
   })
-  var new_abuf
-  if (hdf5.isRgbVolume(header, image)) {
+  let new_abuf = image.array
+  let slope = 1
+  let inter = 0
+  const isRGB = hdf5.isRgbVolume(header, image)
+  const isFloat = new_abuf instanceof Float32Array || new_abuf instanceof Float64Array
+  if (isRGB) {
+    // vector_dimension varies fastest, so voxels are already interleaved RGB24
     header.order.pop()
-    new_abuf = new Uint8Array(hdf5.rgbVoxels(image))
-  } else if (image_min.array.length === 1) {
-    new_abuf = image.array
-  } else {
-    new_abuf = new Float32Array(hdf5.scaleVoxels(image, image_min, image_max, valid_range, isVerbose))
+  } else if (header.order.includes('vector_dimension')) {
+    throw new Error('Only RGB vector_dimension is supported.')
+  } else if (!isFloat) {
+    // values outside valid_range are invalid: clamp as nibabel does (libminc leaves them unclamped)
+    const [lo, hi] = validRange(image)
+    const [typeLo, typeHi] = typeRange(new_abuf)
+    if (lo > typeLo || hi < typeHi) {
+      for (let i = 0; i < new_abuf.length; i++) {
+        new_abuf[i] = new_abuf[i] < lo ? lo : new_abuf[i] > hi ? hi : new_abuf[i]
+      }
+    }
+    if (image_min.array.length > 1 || image_max.array.length > 1) {
+      // NIfTI has one scl_slope/scl_inter per file, so varying scaling is applied here to float32
+      new_abuf = scaleToFloat(new_abuf, image.dims, header.order, image_min, image_max, lo, hi)
+    } else {
+      // one global mapping from valid_range to [image-min, image-max] fits NIfTI scl_slope/scl_inter
+      slope = (image_max.array[0] - image_min.array[0]) / (hi - lo)
+      inter = image_min.array[0] - lo * slope
+      if (slope === 0) {
+        // NIfTI ignores scl_inter when scl_slope is 0, so encode a constant image as 0 * 1 + inter
+        new_abuf.fill(0)
+        slope = 1
+      }
+    }
   }
-  return [header, new_abuf]
+  return [header, new_abuf, isRGB, slope, inter]
 }
 
 function getAffine(spaces) {
@@ -190,11 +248,14 @@ function getAffine(spaces) {
 }
 
 export async function mnc2nii(inBuffer, isVerbose = false) {
-  //try {
-  let arrayBuff = extractArrayBuffer(inBuffer)
+  const arrayBuff =
+    // always copy: readers byte-swap and clamp in place, which must not alter the caller's buffer
+    inBuffer instanceof ArrayBuffer
+      ? inBuffer.slice(0)
+      : inBuffer.buffer.slice(inBuffer.byteOffset, inBuffer.byteOffset + inBuffer.byteLength)
   const dataView = new DataView(arrayBuff)
   const signature = dataView.getUint32(0, false) // false for big-endian
-  let root = []
+  let root
   if (signature === 0x89484446) {
     root = await hdf5.hdf5Reader(arrayBuff, isVerbose)
   } else if (signature === 0x43444601) {
@@ -202,61 +263,67 @@ export async function mnc2nii(inBuffer, isVerbose = false) {
   } else {
     throw new Error('Not a valid MINC format file (signature is not HDF or CDF).')
   }
-  var image = hdf5.findDataset(root, 'image')
-  if (!image) {
-    throw new Error("Can't find image dataset.")
+  // MINC2 may hold reduced-resolution copies (image/1, ...); image/0 is full resolution
+  const scope =
+    ['minc-2.0', 'image', '0'].reduce((link, name) => link?.children.find((c) => c.name === name), root) ?? root
+  var image = hdf5.findDataset(scope, 'image')
+  if (!image?.array) {
+    throw new Error("Can't find image data.")
   }
-  let [header_text, img] = img2nii(root, image)
+  let [header_text, img, isRGB, slope, inter] = img2nii(root, scope, image)
   // n.b. NIFTI dimension order: first dimensions change fastest on disk, MINC is reverse
-  let spaces = header_text.order
+  const fastestFirst = header_text.order
     .slice()
     .reverse()
     .map((key) => ({ name: key, ...header_text[key] }))
+  const isSpatial = (d) => d.name.endsWith('space')
+  const spatial = fastestFirst.filter(isSpatial)
+  // NIfTI wants x, y, z before time; only possible if time varies slowest
+  if (!fastestFirst.slice(0, spatial.length).every(isSpatial)) {
+    throw new Error('A non-spatial dimension varies faster than a spatial one.')
+  }
+  // 2D MINC omits singleton spatial dimensions; restore them so NIfTI keeps 3 spatial axes
+  const names = Object.keys(DEFAULT_COSINES)
+  const cosines = (name) => spatial.find((d) => d.name === name)?.direction_cosines
+  const missing = names
+    .filter((name) => !cosines(name))
+    .map((name, _, absent) => {
+      // with one axis absent, its direction is the right-handed normal of the other two (x = y × z, cyclic)
+      const k = names.indexOf(name)
+      const [a, b] = [cosines(names[(k + 1) % 3]), cosines(names[(k + 2) % 3])]
+      const direction_cosines =
+        absent.length === 1
+          ? [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+          : DEFAULT_COSINES[name]
+      return { name, space_length: 1, step: 1, start: 0, direction_cosines }
+    })
+  const spaces = [...spatial, ...missing, ...fastestFirst.slice(spatial.length)]
   const hdr = new nifti.NIFTI1()
   hdr.affine = getAffine(spaces)
   hdr.littleEndian = true
   hdr.dims = [0, 0, 0, 0, 0, 0, 0, 0] // Default row/column/slice/volume dimensions
+  // NIfTI-1 stores at most 7 dims as int16
+  if (spaces.length > 7 || spaces.some((d) => d.space_length > 32767)) {
+    throw new Error('Image exceeds NIfTI-1 limits (7 dims of at most 32767).')
+  }
   hdr.dims[0] = spaces.length
   for (let i = 0; i < spaces.length; i++) {
     hdr.dims[i + 1] = spaces[i].space_length
   }
-  if (img instanceof Int8Array) {
-    hdr.datatypeCode = 256 // DT_INT8
-    hdr.numBitsPerVoxel = 8
-  } else if (img instanceof Uint8Array) {
-    hdr.datatypeCode = 2 // DT_UINT8
-    hdr.numBitsPerVoxel = 8
-  } else if (img instanceof Int16Array) {
-    hdr.datatypeCode = 4 // DT_INT16
-    hdr.numBitsPerVoxel = 16
-  } else if (img instanceof Uint16Array) {
-    hdr.datatypeCode = 512 // DT_UINT16
-    hdr.numBitsPerVoxel = 16
-  } else if (img instanceof Float32Array) {
-    hdr.datatypeCode = 16 // DT_FLOAT32
-    hdr.numBitsPerVoxel = 32
-  } else {
-    throw new Error('Unknown datatype: ' + img.constructor.name)
-  }
+  hdr.datatypeCode = isRGB ? 128 : NIFTI_TYPES.get(img.constructor) // 128 = DT_RGB24
+  hdr.numBitsPerVoxel = isRGB ? 24 : 8 * img.BYTES_PER_ELEMENT
   hdr.pixDims = [0, 1, 1, 1, 1, 0, 0, 0] // Default voxel size
   for (let i = 0; i < spaces.length; i++) {
     hdr.pixDims[i + 1] = Math.abs(spaces[i].step)
   }
   hdr.vox_offset = 352 // Standard offset
-  hdr.scl_slope = 1
-  hdr.scl_inter = 0
-  hdr.qform_code = 0
+  hdr.scl_slope = slope
+  hdr.scl_inter = inter
   hdr.sform_code = 1 // NIFTI_XFORM_SCANNER_ANAT
-  hdr.littleEndian = true
   hdr.magic = 'n+1'
-  //const nvol = Math.max(1, hdr.dims[4])
-  const bytesPerVoxel = Math.floor(hdr.numBitsPerVoxel / 8)
-  //const nbytes = hdr.dims[1] * hdr.dims[2] * hdr.dims[3] * .. * bytesPerVoxel
-  // Calculate the number of bytes based on all dimensions
-  const nbytes = hdr.dims.slice(1, hdr.dims[0] + 1).reduce((acc, dim) => acc * dim, bytesPerVoxel)
+  const nbytes = hdr.dims.slice(1, hdr.dims[0] + 1).reduce((acc, dim) => acc * dim, hdr.numBitsPerVoxel / 8)
   if (img.byteLength !== nbytes) {
-    let dimString = Array.from({ length: hdr.dims[0] }, (_, i) => hdr.dims[i + 1]).join('×')
-    throw new Error(`Expected ${nbytes} bytes which is correct ${img.byteLength} bytes: ${dimString}:${bytesPerVoxel}`)
+    throw new Error(`Expected ${nbytes} bytes, got ${img.byteLength}`)
   }
   const hdrBuffer = hdr.toArrayBuffer()
   // Merge header and voxel data
@@ -264,23 +331,4 @@ export async function mnc2nii(inBuffer, isVerbose = false) {
   niftiData.set(new Uint8Array(hdrBuffer), 0)
   niftiData.set(new Uint8Array(img.buffer, img.byteOffset, img.byteLength), hdrBuffer.byteLength)
   return niftiData
-  /*} catch (error) {
-    console.error('Error reading MINC file:', error.message)
-  }*/
-}
-
-export function extractArrayBuffer(inBuffer) {
-  if (inBuffer instanceof ArrayBuffer) {
-    return inBuffer
-  }
-  if (inBuffer instanceof Uint8Array) {
-    return inBuffer.buffer.slice(inBuffer.byteOffset, inBuffer.byteOffset + inBuffer.byteLength)
-  }
-  if (typeof inBuffer === 'string') {
-    return new TextEncoder().encode(inBuffer).buffer
-  }
-  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(inBuffer)) {
-    return inBuffer.buffer.slice(inBuffer.byteOffset, inBuffer.byteOffset + inBuffer.byteLength)
-  }
-  throw new Error('Unsupported input type: Expected Uint8Array, ArrayBuffer, Buffer, or string.')
 }

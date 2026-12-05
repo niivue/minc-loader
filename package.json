@@ -9,32 +9,31 @@
     }
   },
   "files": [
-    "src/lib/loader.js"
+    "src/lib/"
   ],
   "keywords": [
     "minc",
-    "vox",
     "loader",
-    " Medical Imaging NetCDF",
+    "Medical Imaging NetCDF",
     "niivue"
   ],
   "author": "NiiVue developers",
-  "license": "BSD-2-Clause",
+  "license": "AGPL-3.0-or-later",
   "description": "A MINC voxel image loader to be used with the NiiVue useLoader method",
   "scripts": {
     "cli": "node ./src/minc2nii.js ./tests/testData/ax2.mnc",
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "vitest",
-    "pretty": "prettier --write \"**/*.js\""
+    "test": "vitest run",
+    "pretty": "bunx prettier --write \"**/*.js\""
   },
   "dependencies": {
-    "nifti-reader-js": "^0.7.1"
+    "nifti-reader-js": "^0.8.1"
   },
   "devDependencies": {
-    "@niivue/niivue": "^0.49.0",
-    "vite": "^6.0.5",
-    "vitest": "^2.1.8"
+    "@niivue/niivue": "1.0.0-rc.264",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   }
 }
